@@ -39,27 +39,87 @@
     "bodycam_backside": {
       "folder": "bodycam_backside",
       "media": "video",
-      "stage": 1
+      "stage": 1,
+      "sample_fps": 1.0,
+      "vlm": {
+        "base_url": "http://127.0.0.1:8000",
+        "api_style": "openai_chat",
+        "chat_path": "/v1/chat/completions",
+        "docs_url": "http://127.0.0.1:8000/docs",
+        "model": "Qwen3-VL-32B-Instruct",
+        "timeout_s": 300,
+        "max_new_tokens": 2048,
+        "max_side": 1024,
+        "temperature": 0.0
+      }
     },
     "doccam": {
       "folder": "doccam",
       "media": "image",
-      "stage": 2
+      "stage": 2,
+      "vlm": {
+        "base_url": "http://127.0.0.1:8000",
+        "api_style": "openai_chat",
+        "chat_path": "/v1/chat/completions",
+        "docs_url": "http://127.0.0.1:8000/docs",
+        "model": "Qwen3-VL-32B-Instruct",
+        "timeout_s": 300,
+        "max_new_tokens": 2048,
+        "max_side": 1024,
+        "temperature": 0.0
+      }
     },
+
     "bodycam_interior": {
       "folder": "bodycam_interior",
       "media": "video",
-      "stage": 3
+      "stage": 3,
+      "sample_fps": 1.0,
+      "vlm": {
+        "base_url": "http://127.0.0.1:8000",
+        "api_style": "openai_chat",
+        "chat_path": "/v1/chat/completions",
+        "docs_url": "http://127.0.0.1:8000/docs",
+        "model": "Qwen3-VL-32B-Instruct",
+        "timeout_s": 300,
+        "max_new_tokens": 2048,
+        "max_side": 1024,
+        "temperature": 0.0
+      }
     },
     "eventcam": {
       "folder": "eventcam",
       "media": "video",
-      "stage": 4
+      "stage": 4,
+      "sample_fps": 1.0,
+      "vlm": {
+        "base_url": "http://127.0.0.1:8000",
+        "api_style": "openai_chat",
+        "chat_path": "/v1/chat/completions",
+        "docs_url": "http://127.0.0.1:8000/docs",
+        "model": "Qwen3-VL-32B-Instruct",
+        "timeout_s": 300,
+        "max_new_tokens": 2048,
+        "max_side": 1024,
+        "temperature": 0.0
+      }
     },
+
     "handcam": {
       "folder": "handcam",
       "media": "image",
-      "stage": 4
+      "stage": 4,
+      "vlm": {
+        "base_url": "http://127.0.0.1:8000",
+        "api_style": "openai_chat",
+        "chat_path": "/v1/chat/completions",
+        "docs_url": "http://127.0.0.1:8000/docs",
+        "model": "Qwen3-VL-32B-Instruct",
+        "timeout_s": 300,
+        "max_new_tokens": 2048,
+        "max_side": 1024,
+        "temperature": 0.0
+      }
     }
   }
 }

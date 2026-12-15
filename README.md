@@ -20,14 +20,16 @@ Shared experiment Drive:
 | 3 | BodyCam interior | inside-truck cleanliness / pest / integrity video | `bodycam_interior/` |
 | 4 | EventCam + HandCam | table unload video + label/seal close-ups | `eventcam/`, `handcam/` |
 
-**Implemented today:** DocCam (VLM field + bbox extraction). Other stages are
-planned schemas only.
+**Implemented today:** BodyCam backside, DocCam, BodyCam interior, EventCam,
+HandCam (local OpenAI-compatible VLM), plus summary report generation.
 
 ---
 
 ## Setup
 
 ```bash
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
@@ -37,6 +39,150 @@ pip install -r requirements.txt
 | `opencv-python-headless` | Read images + draw bboxes |
 | `numpy` | Image arrays |
 
+Local VLM (default for camera stages in `configs/default.json`):
+
+| Endpoint | URL |
+| --- | --- |
+| Docs | http://127.0.0.1:8000/docs |
+| Models | http://127.0.0.1:8000/v1/models |
+| Chat | http://127.0.0.1:8000/v1/chat/completions |
+
+Confirm the server is up before a full cycle:
+
+```bash
+curl -s http://127.0.0.1:8000/health
+```
+
+---
+
+## Full cycle run
+
+End-to-end path for a new experiment: prepare folders → run each stage →
+write `EXP_summary_report.md` / `.pdf`.
+
+Replace `EXP` with your experiment name (e.g. `exp_1`). Use
+`PYTHONPATH=src` and the project venv for every command.
+
+### 0. Prepare experiment media
+
+```bash
+# Copy empty camera folders
+cp -r data/raw/_template data/raw/EXP
+
+# Drop media into the stage folders:
+#   data/raw/EXP/bodycam_backside/   *.mp4 / *.mov
+#   data/raw/EXP/doccam/             *.jpg / *.png
+#   data/raw/EXP/bodycam_interior/   *.mp4 / *.mov
+#   data/raw/EXP/eventcam/           images and/or video
+#   data/raw/EXP/handcam/            *.jpg / *.png
+```
+
+| Stage | Code | CLI |
+| --- | --- | --- |
+| 1 BodyCam backside | `src/alfa_automation/vision/body_cam_backside.py` | `scripts/run_bodycam_backside.py` |
+| 2 DocCam | `src/alfa_automation/vision/doc_cam.py` | `scripts/run_doc_cam.py` |
+| 3 BodyCam interior | `src/alfa_automation/vision/body_cam_interior.py` | `scripts/run_bodycam_interior.py` |
+| 4a EventCam | `src/alfa_automation/vision/event_cam.py` | `scripts/run_eventcam.py` |
+| 4b HandCam | `src/alfa_automation/vision/hand_cam.py` | `scripts/run_handcam.py` |
+| Summary | `scripts/regen_summary_report.py` | same |
+
+Video stages sample at **1 FPS** (one frame + JSON per second of video).
+
+### 1. BodyCam backside
+
+```bash
+PYTHONPATH=src python scripts/run_bodycam_backside.py --exp EXP
+# optional single video:
+PYTHONPATH=src python scripts/run_bodycam_backside.py --exp EXP \
+  --video "data/raw/EXP/bodycam_backside/your_video.mp4"
+```
+
+Outputs: `outputs/results/EXP/bodycam_backside/<video_stem>/frames/*.jpg|*.json`
+and `summary.json`.
+
+### 2. DocCam
+
+```bash
+PYTHONPATH=src python scripts/run_doc_cam.py --exp EXP
+# optional single image:
+PYTHONPATH=src python scripts/run_doc_cam.py --exp EXP \
+  --image data/raw/EXP/doccam/IMG.jpg
+# optional aggregate JSON as well:
+PYTHONPATH=src python scripts/run_doc_cam.py --exp EXP \
+  --out outputs/results/EXP/doccam/doccam.json
+```
+
+Outputs: one JSON per image `outputs/results/EXP/doccam/<stem>.json`,
+plus `*_annotated.jpg` (and optional aggregate via `--out`).
+
+### 3. BodyCam interior
+
+Interior-only prompt (ignores outside-the-vehicle content).
+
+```bash
+PYTHONPATH=src python scripts/run_bodycam_interior.py --exp EXP
+# optional single video:
+PYTHONPATH=src python scripts/run_bodycam_interior.py --exp EXP \
+  --video "data/raw/EXP/bodycam_interior/your_video.MOV"
+```
+
+Outputs: `outputs/results/EXP/bodycam_interior/<video_stem>/frames/*.jpg|*.json`
+and `summary.json`.
+
+### 4a. EventCam
+
+```bash
+PYTHONPATH=src python scripts/run_eventcam.py --exp EXP
+```
+
+Outputs: `outputs/results/EXP/eventcam/<stem>.json` (and video frame dumps if
+video is present).
+
+### 4b. HandCam
+
+Structured `label_details` + free-text `labels_desc` per item (see schema
+below).
+
+```bash
+PYTHONPATH=src python scripts/run_handcam.py --exp EXP
+```
+
+Outputs: `outputs/results/EXP/handcam/<stem>.json` (one JSON per image).
+
+### 5. Summary report
+
+After the stages you need have finished:
+
+```bash
+PYTHONPATH=src python scripts/regen_summary_report.py EXP
+```
+
+Writes:
+
+- `outputs/results/EXP/EXP_summary_report.md` — stage-by-stage README schemas
+  (DocCam bboxes dropped; low-res image thumbs under `summary_thumbs/`)
+- `outputs/results/EXP/EXP_summary_report.pdf` — same report as PDF (images embedded)
+- `outputs/results/experiment_summary_report.json` — machine-readable twin
+
+### One-shot example (`exp_1`)
+
+```bash
+source .venv/bin/activate
+export PYTHONPATH=src
+
+python scripts/run_bodycam_backside.py --exp exp_1
+python scripts/run_doc_cam.py --exp exp_1
+python scripts/run_bodycam_interior.py --exp exp_1
+python scripts/run_eventcam.py --exp exp_1
+python scripts/run_handcam.py --exp exp_1
+python scripts/regen_summary_report.py exp_1
+```
+
+Open: `outputs/results/exp_1/exp_1_summary_report.md` (and `.pdf`)
+
+Skip any stage whose `data/raw/EXP/<camera>/` folder has no media. Stages can
+be re-run independently; regenerate the summary whenever outputs change.
+
 ---
 
 ## Repo layout
@@ -44,15 +190,20 @@ pip install -r requirements.txt
 | Path | Purpose |
 | --- | --- |
 | `src/alfa_automation/` | Package: `vision`, `capture`, `control`, `pipeline`, `automation`, `utils` |
-| `src/alfa_automation/vision/doc_cam.py` | DocCam class |
-| `scripts/run_doc_cam.py` | DocCam CLI |
+| `src/alfa_automation/vision/body_cam_backside.py` | BodyCam backside |
+| `src/alfa_automation/vision/doc_cam.py` | DocCam |
+| `src/alfa_automation/vision/body_cam_interior.py` | BodyCam interior |
+| `src/alfa_automation/vision/event_cam.py` | EventCam |
+| `src/alfa_automation/vision/hand_cam.py` | HandCam |
+| `scripts/run_*.py` | Per-camera CLIs |
+| `scripts/regen_summary_report.py` | Build `EXP_summary_report.md` + `.pdf` |
 | `data/raw/<exp_name>/` | Per-experiment captures (camera subfolders) |
 | `data/raw/_template/` | Empty camera folder template for new experiments |
 | `data/{processed,datasets,annotations,templates}/` | Derived / training data |
 | `models/{weights,checkpoints}/` | Model artifacts (do not commit large weights) |
 | `configs/default.json` | Drive URL, VLM/OCR/detector API links, camera map |
 | `configs/local.json` | Optional local overrides (**gitignored**) |
-| `outputs/results/` | Run artifacts (JSON + annotated images) |
+| `outputs/results/` | Run artifacts (JSON + annotated images + summary) |
 | `docs/adr/` | Architecture Decision Records (optional history) |
 
 ---
@@ -178,13 +329,40 @@ Video of truck interior (CLEAN / LITTERED / WET FLOOR focus).
 - EventCam — video of items on the table / front area
 - HandCam — close-up images of labels and seals
 
+`labels_desc` is the free-text label summary (what used to live in
+`label_details` as a string). `label_details` is the structured parse of
+that label.
+
 ```json
 {
   "item_count": null,
   "items": [
     {
       "seal_integrity": null,
-      "label_details": null
+      "labels_desc": null,
+      "label_details": {
+        "company_name": null,
+        "company_address": null,
+        "material_type": null,
+        "status": null,
+        "material_code": null,
+        "material_name": null,
+        "batch_no": null,
+        "container": null,
+        "mfg_date": null,
+        "exp_date": null,
+        "retest_date": null,
+        "net_qty": null,
+        "total_qty": null,
+        "manufacturer": null,
+        "supplier": null,
+        "po_no": null,
+        "invoice_no": null,
+        "received_on": null,
+        "challan_no": null,
+        "coa_ref": null,
+        "storage_condition": null
+      }
     }
   ]
 }
@@ -203,18 +381,16 @@ writes an annotated overlay under `outputs/results/<exp_name>/doccam/`.
 ### CLI
 
 ```bash
-# All images in the experiment doccam folder
-PYTHONPATH=src python scripts/run_doc_cam.py --exp exp_name \
-  --out outputs/results/exp_name/doccam.json
+# All images → one JSON per image under outputs/results/exp_name/doccam/
+PYTHONPATH=src python scripts/run_doc_cam.py --exp exp_name
 
 # Single image
 PYTHONPATH=src python scripts/run_doc_cam.py --exp exp_name \
-  --image data/raw/exp_name/doccam/IMG_2439.jpg \
-  --out outputs/results/exp_name/doccam.json
+  --image data/raw/exp_name/doccam/IMG_2439.jpg
 
-# Skip drawing boxes
+# Skip drawing boxes; optional aggregate JSON
 PYTHONPATH=src python scripts/run_doc_cam.py --exp exp_name --no-draw \
-  --out outputs/results/exp_name/doccam.json
+  --out outputs/results/exp_name/doccam/doccam.json
 ```
 
 | Flag | Meaning |
@@ -229,7 +405,8 @@ PYTHONPATH=src python scripts/run_doc_cam.py --exp exp_name --no-draw \
 
 | Path | Description |
 | --- | --- |
-| `outputs/results/<exp>/doccam.json` | Extraction JSON (`--out`) |
+| `outputs/results/<exp>/doccam/<stem>.json` | Per-image extraction JSON |
+| `outputs/results/<exp>/doccam/doccam.json` | Optional aggregate (`--out`) |
 | `outputs/results/<exp>/doccam/<stem>_annotated.jpg` | Original with field bboxes |
 
 ### Python API

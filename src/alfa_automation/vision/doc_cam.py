@@ -255,6 +255,27 @@ def draw_field_boxes(
     return canvas
 
 
+# Local OpenAI-compatible VLM defaults (overridable via cameras.doccam.vlm).
+DEFAULT_LOCAL_VLM = {
+    "base_url": "http://127.0.0.1:8000",
+    "api_style": "openai_chat",
+    "chat_path": "/v1/chat/completions",
+    "docs_url": "http://127.0.0.1:8000/docs",
+    "model": "Qwen3-VL-32B-Instruct",
+    "timeout_s": 300,
+    "max_new_tokens": 2048,
+    "max_side": 1024,
+    "temperature": 0.0,
+    "top_p": 1.0,
+}
+
+
+def _merge_vlm_cfg(base: dict, overlay: dict) -> dict:
+    out = dict(base)
+    out.update(overlay)
+    return out
+
+
 class DocCam:
     """Extract plan.md DocCam fields + bboxes from one image or an experiment."""
 
@@ -265,12 +286,29 @@ class DocCam:
         vlm: VlmClient | None = None,
     ):
         self.config = config if config is not None else load_config(config_path)
-        self.vlm = vlm or VlmClient(self.config["vlm"])
         cam = self.config.get("cameras", {}).get("doccam", {})
         self.folder_name = cam.get("folder", "doccam")
         self.raw_root = Path(self.config.get("paths", {}).get("raw_root", "data/raw"))
         out_root = self.config.get("paths", {}).get("outputs_root", "outputs/results")
         self.outputs_root = Path(out_root)
+
+        if vlm is not None:
+            self.vlm = vlm
+        else:
+            global_vlm = dict(self.config.get("vlm", {}))
+            camera_vlm = dict(cam.get("vlm", {}))
+            if camera_vlm:
+                vlm_cfg = _merge_vlm_cfg(global_vlm, camera_vlm)
+            elif str(global_vlm.get("api_style", "")).lower() in {
+                "openai_chat",
+                "chat",
+                "openai",
+            }:
+                vlm_cfg = global_vlm
+            else:
+                # Prefer local chat API for DocCam when no camera override is set.
+                vlm_cfg = dict(DEFAULT_LOCAL_VLM)
+            self.vlm = VlmClient(vlm_cfg)
 
     def exp_doccam_dir(self, exp_name: str) -> Path:
         root = self.raw_root if self.raw_root.is_absolute() else repo_root() / self.raw_root
@@ -285,18 +323,23 @@ class DocCam:
             images.extend(folder.glob(pattern))
         return sorted({p.resolve() for p in images if p.is_file()})
 
-    def _annotated_path(self, image_path: Path, exp_name: str | None = None) -> Path:
+    def _result_dir(self, exp_name: str | None = None) -> Path:
         out_root = (
             self.outputs_root
             if self.outputs_root.is_absolute()
             else repo_root() / self.outputs_root
         )
-        if exp_name:
-            dest_dir = out_root / exp_name / "doccam"
-        else:
-            dest_dir = out_root / "doccam"
+        dest_dir = out_root / exp_name / "doccam" if exp_name else out_root / "doccam"
         dest_dir.mkdir(parents=True, exist_ok=True)
-        return dest_dir / f"{image_path.stem}_annotated{image_path.suffix}"
+        return dest_dir
+
+    def _annotated_path(self, image_path: Path, exp_name: str | None = None) -> Path:
+        return self._result_dir(exp_name) / (
+            f"{image_path.stem}_annotated{image_path.suffix}"
+        )
+
+    def _json_path(self, image_path: Path, exp_name: str | None = None) -> Path:
+        return self._result_dir(exp_name) / f"{image_path.stem}.json"
 
     def extract(
         self,
@@ -304,15 +347,20 @@ class DocCam:
         *,
         exp_name: str | None = None,
         save_annotated: bool = True,
+        save_json: bool = True,
         annotated_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """
         Hit the VLM on one document image.
 
+        Writes one JSON per image when ``save_json`` and ``exp_name`` are set:
+          outputs/results/<exp>/doccam/<stem>.json
+
         Returns:
           {
             "image": <path>,
             "annotated_image": <path or null>,
+            "json": <path or null>,
             "image_size": {"width": W, "height": H},
             "fields": {
               "<key>": {"value": str, "bbox": [x1,y1,x2,y2]|null, "bbox_norm": ...}
@@ -332,11 +380,11 @@ class DocCam:
             prompt=USER_PROMPT,
             image_paths=[path],
             system_prompt=SYSTEM_PROMPT,
-            max_new_tokens=max(
-                1024, int(self.config.get("vlm", {}).get("max_new_tokens", 256))
+            max_new_tokens=int(
+                getattr(self.vlm, "defaults", {}).get("max_new_tokens", 2048)
             ),
             temperature=0.0,
-            max_side=max(1280, int(self.config.get("vlm", {}).get("max_side", 1024))),
+            max_side=int(getattr(self.vlm, "defaults", {}).get("max_side", 1024)),
         )
         fields = normalize_doc_result(_parse_json_object(text), width, height)
 
@@ -351,15 +399,34 @@ class DocCam:
                 raise RuntimeError(f"Failed to write annotated image: {dest}")
             annotated_out = str(dest.resolve())
 
-        return {
+        result: dict[str, Any] = {
             "image": str(path),
             "annotated_image": annotated_out,
             "image_size": {"width": width, "height": height},
             "fields": fields,
+            "json": None,
         }
 
-    def run_exp(self, exp_name: str, save_annotated: bool = True) -> list[dict[str, Any]]:
-        """Process every image under data/raw/<exp_name>/doccam/."""
+        if save_json and exp_name:
+            json_dest = self._json_path(path, exp_name=exp_name)
+            json_dest.write_text(
+                json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+            result["json"] = str(json_dest.resolve())
+
+        return result
+
+    def run_exp(
+        self,
+        exp_name: str,
+        save_annotated: bool = True,
+        save_json: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Process every image under data/raw/<exp_name>/doccam/.
+
+        Writes one JSON per image under outputs/results/<exp>/doccam/<stem>.json
+        """
         results: list[dict[str, Any]] = []
         for image in self.list_images(exp_name):
             results.append(
@@ -367,6 +434,7 @@ class DocCam:
                     image,
                     exp_name=exp_name,
                     save_annotated=save_annotated,
+                    save_json=save_json,
                 )
             )
         return results
@@ -396,7 +464,7 @@ def main() -> None:
     parser.add_argument(
         "--out",
         default=None,
-        help="Optional output JSON path",
+        help="Optional aggregate JSON path (per-image JSONs are always written)",
     )
     parser.add_argument(
         "--no-draw",
@@ -411,9 +479,14 @@ def main() -> None:
             args.image,
             exp_name=args.exp,
             save_annotated=not args.no_draw,
+            save_json=True,
         )
     else:
-        payload = cam.run_exp(args.exp, save_annotated=not args.no_draw)
+        payload = cam.run_exp(
+            args.exp,
+            save_annotated=not args.no_draw,
+            save_json=True,
+        )
 
     text = json.dumps(payload, indent=2, ensure_ascii=False)
     print(text)
