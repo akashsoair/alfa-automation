@@ -1,0 +1,32 @@
+# Local overrides (API hosts, secrets) — copy from configs/local.json.example
+configs/local.json
+
+# Env / secrets
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+
+# Models & heavy media (keep folder structure via .gitkeep)
+models/weights/**
+!models/weights/.gitkeep
+models/checkpoints/**
+!models/checkpoints/.gitkeep
+data/raw/**
+!data/raw/.gitkeep
+!data/raw/_template/
+!data/raw/_template/**
+outputs/**
+!outputs/.gitkeep
+!outputs/**/.gitkeep
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

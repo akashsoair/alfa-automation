@@ -1,0 +1,6 @@
+{
+  "vlm": {
+    "base_url": "http://217.18.55.127:8091",
+    "model": "Qwen/Qwen3-VL-8B-Instruct-FP8"
+  }
+}
