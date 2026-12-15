@@ -1,0 +1,65 @@
+{
+  "drive": {
+    "experiment_data_url": "https://drive.google.com/drive/folders/13SoDrHRMYlaiZYlHtNvcpk7f2bouPkae?usp=sharing"
+  },
+  "paths": {
+    "raw_root": "data/raw",
+    "outputs_root": "outputs/results",
+    "template_exp": "data/raw/_template"
+  },
+  "vlm": {
+    "base_url": "http://217.18.55.127:8091",
+    "generate_path": "/generate",
+    "docs_url": "http://217.18.55.127:8091/docs",
+    "health_url": "http://217.18.55.127:8091/health",
+    "model_url": "http://217.18.55.127:8091/model",
+    "api_key_header": "X-API-Key",
+    "api_key_env": "ALFA_VLM_API_KEY",
+    "model": "Qwen/Qwen3-VL-8B-Instruct-FP8",
+    "timeout_s": 120,
+    "max_new_tokens": 256,
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "repetition_penalty": 1.0,
+    "max_side": 1024
+  },
+  "ocr": {
+    "base_url": "",
+    "api_key_env": "ALFA_OCR_API_KEY",
+    "timeout_s": 60
+  },
+  "detector": {
+    "base_url": "",
+    "api_key_env": "ALFA_DETECTOR_API_KEY",
+    "model": "",
+    "timeout_s": 60
+  },
+  "cameras": {
+    "bodycam_backside": {
+      "folder": "bodycam_backside",
+      "media": "video",
+      "stage": 1
+    },
+    "doccam": {
+      "folder": "doccam",
+      "media": "image",
+      "stage": 2
+    },
+    "bodycam_interior": {
+      "folder": "bodycam_interior",
+      "media": "video",
+      "stage": 3
+    },
+    "eventcam": {
+      "folder": "eventcam",
+      "media": "video",
+      "stage": 4
+    },
+    "handcam": {
+      "folder": "handcam",
+      "media": "image",
+      "stage": 4
+    }
+  }
+}
