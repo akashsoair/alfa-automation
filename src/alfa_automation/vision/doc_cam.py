@@ -10,30 +10,77 @@ from typing import Any
 import cv2
 import numpy as np
 
-from alfa_automation.utils.config import load_config, repo_root
+from alfa_automation.utils.config import camera_vlm_config, load_config, repo_root
+from alfa_automation.utils.progress import StageProgress
+from alfa_automation.utils.results import prepare_result_run, resolve_result_id
+from alfa_automation.utils.timing import elapsed_s, start_timer
 from alfa_automation.utils.vlm_client import VlmClient
+from alfa_automation.vision.field_values import (
+    ABSENT,
+    coerce_annex1_sign,
+    coerce_received,
+    fill_absent,
+    is_absent,
+)
 
-# Schema keys from README.md — DocCam scanning schema
+# Schema keys from README.md / WIP Scanning Flows checklist — DocCam
 DOC_FIELDS = (
+    "gate_entry_num",
     "delivery_challan_num",
+    "delivery_challan_date",
     "invoice_num",
+    "invoice_date",
     "purchase_order_num",
+    "purchase_order_date",
+    "supplier_name",
     "material_id",
+    "material_description",
     "material_qty",
     "manufacturer_name",
+    "coa_received",
+    "coa_batch_num",
+    "coa_mfg_date",
+    "coa_exp_retest_date",
+    "msds_received",
+    "annex1_received_by_sign",
+    "annex1_received_date",
     "annex1_stamp",
 )
 
+# Fields that may legitimately be "NA" rather than null.
+DOC_NA_FIELDS = {"msds_received"}
+
 # Distinct BGR colors for overlays
 FIELD_COLORS = {
+    "gate_entry_num": (180, 80, 255),
     "delivery_challan_num": (255, 128, 0),
+    "delivery_challan_date": (200, 100, 0),
     "invoice_num": (0, 200, 0),
+    "invoice_date": (0, 140, 0),
     "purchase_order_num": (0, 165, 255),
+    "purchase_order_date": (0, 120, 200),
+    "supplier_name": (255, 80, 80),
     "material_id": (255, 0, 255),
+    "material_description": (200, 0, 200),
     "material_qty": (255, 255, 0),
     "manufacturer_name": (0, 255, 255),
+    "coa_received": (128, 255, 128),
+    "coa_batch_num": (80, 200, 80),
+    "coa_mfg_date": (40, 160, 40),
+    "coa_exp_retest_date": (20, 120, 20),
+    "msds_received": (0, 128, 255),
+    "annex1_received_by_sign": (80, 80, 255),
+    "annex1_received_date": (40, 40, 200),
     "annex1_stamp": (0, 0, 255),
 }
+
+
+def _doc_json_template() -> str:
+    inner = ",\n".join(
+        f'  "{key}": {{"value": "ABSENT", "bbox": null}}' for key in DOC_FIELDS
+    )
+    return "{\n" + inner + "\n}"
+
 
 SYSTEM_PROMPT = (
     "You are a careful document OCR + grounding extractor for inbound truck "
@@ -41,49 +88,61 @@ SYSTEM_PROMPT = (
     "No markdown fences, no commentary, no extra keys."
 )
 
-USER_PROMPT = """Read this document image carefully (invoice / delivery challan / PO).
+USER_PROMPT = f"""Read this document image carefully (invoice / delivery challan /
+PO / gate pass / CoA / MSDS / Annex-1 receiving form).
 Extract ALL fields below. Every key must appear in the JSON — never omit a key.
 
 For each field return an object with:
-- "value": extracted text, or null if missing / unreadable
+- "value": extracted text, or "ABSENT" if missing / unreadable
 - "bbox": [x1, y1, x2, y2] in normalized coordinates from 0 to 1000
   relative to the full image (x right, y down). x1<x2, y1<y2.
-  bbox must tightly cover the region where that value (or stamp) appears.
-  If value is null, set bbox to null.
+  bbox must tightly cover the region where that value (or stamp / sign) appears.
+  If value is "ABSENT", set bbox to null. If value is "NA", bbox may be null.
 
 Return exactly:
-{
-  "delivery_challan_num": {"value": null, "bbox": null},
-  "invoice_num": {"value": null, "bbox": null},
-  "purchase_order_num": {"value": null, "bbox": null},
-  "material_id": {"value": null, "bbox": null},
-  "material_qty": {"value": null, "bbox": null},
-  "manufacturer_name": {"value": null, "bbox": null},
-  "annex1_stamp": {"value": null, "bbox": null}
-}
+{_doc_json_template()}
 
 Field mapping rules:
-- invoice_num: Invoice No / Bill No / Tax Invoice number (e.g. VEC-…).
+- gate_entry_num: Gate Entry No. from a gate pass, if given on this page.
 - delivery_challan_num: Delivery Challan / DC / Challan No. If the title is
   "Tax Invoice cum Delivery Challan" (or similar) and there is no separate DC
   number, copy the same value as invoice_num and use the same bbox.
+- delivery_challan_date: date printed for the delivery challan / DC.
+- invoice_num: Invoice No / Bill No / Tax Invoice number (e.g. VEC-…).
+- invoice_date: invoice / bill date.
 - purchase_order_num: Purchase Order / PO No / Buyer's Order No. Also check
   Remarks / Order / Reference lines (e.g. "Order (#15454)" → "15454").
+- purchase_order_date: PO / Buyer's Order date if printed.
+- supplier_name: supplier / seller / vendor company name (not Bill To / buyer).
 - material_id: primary product / material / item / SKU / part / HSN or product
   code from the line items.
-- material_qty: total quantity from the items table (number + unit if written).
-- manufacturer_name: seller / supplier / manufacturer company name in the header
-  (not the Bill To / buyer).
+- material_description: material / product description / name on the line items.
+- material_qty: DC / invoice quantity from the items table (number + unit if written).
+- manufacturer_name: manufacturer company name if stated; if only the seller is
+  shown and it is the manufacturer, use that name.
+- coa_received: MUST be exactly "RECEIVED" or "NOT RECEIVED".
+  Use "RECEIVED" only if a Certificate of Analysis / CoA is present on this
+  page or clearly attached. Use "NOT RECEIVED" if this paperwork has no CoA.
+- coa_batch_num / coa_mfg_date / coa_exp_retest_date: batch, mfg date, and
+  Exp/Retest date as printed on the CoA. Only if coa_received is "RECEIVED";
+  else "ABSENT".
+- msds_received: MUST be exactly "RECEIVED", "NOT RECEIVED", or "NA".
+  Use "NA" when the material is clearly not hazardous (MSDS not applicable).
+- annex1_received_by_sign: MUST be "SIGNED" or "NOT SIGNED" for the Annex-1
+  "Received By" box. If the signer name is readable, you may use that name
+  instead of "SIGNED".
+- annex1_received_date: date written/stamped in the Annex-1 received stamp area.
 - annex1_stamp: whenever any rubber stamp / seal is visible (Annex-1, company,
   authorized signatory), describe it briefly and bbox the stamp region.
   Example value: "blue circular stamp: Vishal Peripherals". If no stamp, value
   and bbox are null.
 
-Always include every key. Unreadable / absent fields → value: null, bbox: null.
+Always include every key. Unreadable / absent fields → value: "ABSENT", bbox: null.
 Read printed text accurately; do not invent values. Bboxes must be on the page.
 """
 
 IMAGE_GLOBS = ("*.jpg", "*.jpeg", "*.png", "*.webp", "*.bmp", "*.JPG", "*.JPEG", "*.PNG")
+PDF_GLOBS = ("*.pdf", "*.PDF")
 
 
 def _parse_json_object(text: str) -> dict[str, Any]:
@@ -155,13 +214,15 @@ def _norm_to_pixels(
     return px
 
 
-def _coerce_value(raw: Any) -> str | None:
+def _coerce_value(raw: Any, *, keep_na: bool = False) -> str | None:
     """Missing / empty / null → None; otherwise stripped string."""
     if raw is None:
         return None
     text = str(raw).strip()
-    if not text or text.lower() in {"null", "none", "n/a", "na"}:
+    if not text or text.lower() in {"null", "none"}:
         return None
+    if text.lower() in {"n/a", "na"}:
+        return "NA" if keep_na else None
     return text
 
 
@@ -172,20 +233,30 @@ def normalize_doc_result(
     out: dict[str, dict[str, Any]] = {}
     for key in DOC_FIELDS:
         item = raw.get(key, None)
+        keep_na = key in DOC_NA_FIELDS
         if isinstance(item, str):
-            value = _coerce_value(item)
+            value = _coerce_value(item, keep_na=keep_na)
             bbox_raw = None
         elif isinstance(item, dict):
-            value = _coerce_value(item.get("value"))
+            value = _coerce_value(item.get("value"), keep_na=keep_na)
             bbox_raw = item.get("bbox", item.get("bbox_2d"))
         else:
             # Missing key or unexpected type → still emit the field as null
             value = None
             bbox_raw = None
 
+        if key == "coa_received":
+            value = coerce_received(value)
+        elif key == "msds_received":
+            value = coerce_received(value, allow_na=True)
+        elif key == "annex1_received_by_sign":
+            value = coerce_annex1_sign(value)
+        elif value is None:
+            value = ABSENT
+
         bbox_norm = _as_bbox(bbox_raw)
         bbox_px: list[int] | None
-        if value is None:
+        if is_absent(value):
             bbox_norm = None
             bbox_px = None
         elif bbox_norm is None:
@@ -204,11 +275,11 @@ def normalize_doc_result(
                 bbox_norm = [round(v, 2) for v in bbox_norm]
 
         out[key] = {
-            "value": value,
+            "value": value if value is not None else ABSENT,
             "bbox": bbox_px,
             "bbox_norm": bbox_norm,
         }
-    return out
+    return fill_absent(out)
 
 
 def draw_field_boxes(
@@ -224,7 +295,7 @@ def draw_field_boxes(
     for key, item in fields.items():
         bbox = item.get("bbox")
         value = item.get("value")
-        if not bbox or value is None:
+        if not bbox or is_absent(value):
             continue
         x1, y1, x2, y2 = [int(v) for v in bbox]
         color = FIELD_COLORS.get(key, (0, 255, 0))
@@ -255,27 +326,6 @@ def draw_field_boxes(
     return canvas
 
 
-# Local OpenAI-compatible VLM defaults (overridable via cameras.doccam.vlm).
-DEFAULT_LOCAL_VLM = {
-    "base_url": "http://127.0.0.1:8000",
-    "api_style": "openai_chat",
-    "chat_path": "/v1/chat/completions",
-    "docs_url": "http://127.0.0.1:8000/docs",
-    "model": "Qwen3-VL-32B-Instruct",
-    "timeout_s": 300,
-    "max_new_tokens": 2048,
-    "max_side": 1024,
-    "temperature": 0.0,
-    "top_p": 1.0,
-}
-
-
-def _merge_vlm_cfg(base: dict, overlay: dict) -> dict:
-    out = dict(base)
-    out.update(overlay)
-    return out
-
-
 class DocCam:
     """Extract plan.md DocCam fields + bboxes from one image or an experiment."""
 
@@ -295,20 +345,7 @@ class DocCam:
         if vlm is not None:
             self.vlm = vlm
         else:
-            global_vlm = dict(self.config.get("vlm", {}))
-            camera_vlm = dict(cam.get("vlm", {}))
-            if camera_vlm:
-                vlm_cfg = _merge_vlm_cfg(global_vlm, camera_vlm)
-            elif str(global_vlm.get("api_style", "")).lower() in {
-                "openai_chat",
-                "chat",
-                "openai",
-            }:
-                vlm_cfg = global_vlm
-            else:
-                # Prefer local chat API for DocCam when no camera override is set.
-                vlm_cfg = dict(DEFAULT_LOCAL_VLM)
-            self.vlm = VlmClient(vlm_cfg)
+            self.vlm = VlmClient(camera_vlm_config(self.config, "doccam"))
 
     def exp_doccam_dir(self, exp_name: str) -> Path:
         root = self.raw_root if self.raw_root.is_absolute() else repo_root() / self.raw_root
@@ -323,13 +360,48 @@ class DocCam:
             images.extend(folder.glob(pattern))
         return sorted({p.resolve() for p in images if p.is_file()})
 
+    def list_pdfs(self, exp_name: str) -> list[Path]:
+        folder = self.exp_doccam_dir(exp_name)
+        if not folder.is_dir():
+            raise FileNotFoundError(f"DocCam folder not found: {folder}")
+        pdfs: list[Path] = []
+        for pattern in PDF_GLOBS:
+            pdfs.extend(folder.glob(pattern))
+        return sorted({p.resolve() for p in pdfs if p.is_file()})
+
+    def rasterize_pdf(self, pdf_path: Path, exp_name: str | None = None) -> list[Path]:
+        """Convert PDF pages to JPEG under the DocCam result dir."""
+        import subprocess
+
+        pdf_path = Path(pdf_path).resolve()
+        pages_dir = self._result_dir(exp_name) / "_pdf_pages"
+        pages_dir.mkdir(parents=True, exist_ok=True)
+        safe_stem = pdf_path.stem.replace(" ", "_")
+        prefix = pages_dir / safe_stem
+        # pdftoppm writes <prefix>-1.jpg, <prefix>-2.jpg, ...
+        cmd = [
+            "pdftoppm",
+            "-jpeg",
+            "-r",
+            "200",
+            str(pdf_path),
+            str(prefix),
+        ]
+        subprocess.run(cmd, check=True)
+        pages = sorted(pages_dir.glob(f"{safe_stem}-*.jpg"))
+        if not pages:
+            raise RuntimeError(f"Failed to rasterize PDF: {pdf_path}")
+        return pages
+
     def _result_dir(self, exp_name: str | None = None) -> Path:
         out_root = (
             self.outputs_root
             if self.outputs_root.is_absolute()
             else repo_root() / self.outputs_root
         )
-        dest_dir = out_root / exp_name / "doccam" if exp_name else out_root / "doccam"
+        dest_dir = (
+            out_root / resolve_result_id() / "doccam" if exp_name else out_root / "doccam"
+        )
         dest_dir.mkdir(parents=True, exist_ok=True)
         return dest_dir
 
@@ -371,11 +443,23 @@ class DocCam:
         if not path.is_file():
             raise FileNotFoundError(f"Image not found: {path}")
 
+        # PDF: rasterize first page (use run_exp / extract_pdf for all pages).
+        if path.suffix.lower() == ".pdf":
+            pages = self.rasterize_pdf(path, exp_name=exp_name)
+            return self.extract(
+                pages[0],
+                exp_name=exp_name,
+                save_annotated=save_annotated,
+                save_json=save_json,
+                annotated_path=annotated_path,
+            )
+
         image_bgr = cv2.imread(str(path))
         if image_bgr is None:
             raise ValueError(f"Failed to read image: {path}")
         height, width = image_bgr.shape[:2]
 
+        t0 = start_timer()
         text = self.vlm.generate_text(
             prompt=USER_PROMPT,
             image_paths=[path],
@@ -387,6 +471,7 @@ class DocCam:
             max_side=int(getattr(self.vlm, "defaults", {}).get("max_side", 1024)),
         )
         fields = normalize_doc_result(_parse_json_object(text), width, height)
+        image_elapsed = elapsed_s(t0)
 
         annotated_out: str | None = None
         if save_annotated:
@@ -404,6 +489,7 @@ class DocCam:
             "annotated_image": annotated_out,
             "image_size": {"width": width, "height": height},
             "fields": fields,
+            "elapsed_s": image_elapsed,
             "json": None,
         }
 
@@ -427,15 +513,44 @@ class DocCam:
 
         Writes one JSON per image under outputs/results/<exp>/doccam/<stem>.json
         """
+        t0 = start_timer()
+        jobs: list[Path] = list(self.list_images(exp_name))
+        for pdf in self.list_pdfs(exp_name):
+            jobs.extend(self.rasterize_pdf(pdf, exp_name=exp_name))
         results: list[dict[str, Any]] = []
-        for image in self.list_images(exp_name):
-            results.append(
-                self.extract(
-                    image,
-                    exp_name=exp_name,
-                    save_annotated=save_annotated,
-                    save_json=save_json,
+        progress = StageProgress(len(jobs), desc="doccam")
+        try:
+            for image in jobs:
+                results.append(
+                    self.extract(
+                        image,
+                        exp_name=exp_name,
+                        save_annotated=save_annotated,
+                        save_json=save_json,
+                    )
                 )
+                progress.update(current=image.name)
+            progress.close()
+        except Exception:
+            progress.close(status="failed")
+            raise
+        if save_json:
+            timing = {
+                "stage": "doccam",
+                "elapsed_s": elapsed_s(t0),
+                "image_count": len(results),
+                "images": [
+                    {
+                        "image": Path(r.get("image") or "").name,
+                        "elapsed_s": r.get("elapsed_s"),
+                    }
+                    for r in results
+                ],
+            }
+            dest = self._result_dir(exp_name) / "timing.json"
+            dest.write_text(
+                json.dumps(timing, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
             )
         return results
 
@@ -471,16 +586,36 @@ def main() -> None:
         action="store_true",
         help="Skip writing annotated images",
     )
+    parser.add_argument(
+        "--result",
+        default=None,
+        help="Result folder name under outputs/results/ (default: <exp>_YYYYMMDD_HHMMSS)",
+    )
     args = parser.parse_args()
 
+    result_id = prepare_result_run(args.exp, args.result, config=load_config(args.config) if args.config else None)
+    print(f"result_id: {result_id}")
     cam = DocCam(config_path=args.config)
     if args.image:
-        payload: Any = cam.extract(
-            args.image,
-            exp_name=args.exp,
-            save_annotated=not args.no_draw,
-            save_json=True,
-        )
+        image_path = Path(args.image)
+        if image_path.suffix.lower() == ".pdf":
+            payload = []
+            for page in cam.rasterize_pdf(image_path, exp_name=args.exp):
+                payload.append(
+                    cam.extract(
+                        page,
+                        exp_name=args.exp,
+                        save_annotated=not args.no_draw,
+                        save_json=True,
+                    )
+                )
+        else:
+            payload = cam.extract(
+                args.image,
+                exp_name=args.exp,
+                save_annotated=not args.no_draw,
+                save_json=True,
+            )
     else:
         payload = cam.run_exp(
             args.exp,

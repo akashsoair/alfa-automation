@@ -10,9 +10,25 @@ from typing import Any
 import requests
 
 
+# Live VLM host limits (GET /health).
+MAX_NEW_TOKENS = 2048
+MAX_IMAGE_SIDE = 1080
+
+
+def _clamp_int(value: Any, *, default: int, lo: int, hi: int) -> int:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(hi, n))
+
+
 class VlmClient:
     def __init__(self, vlm_cfg: dict[str, Any]):
-        self.base_url = vlm_cfg["base_url"].rstrip("/")
+        base_url = str(vlm_cfg.get("base_url") or "").strip().rstrip("/")
+        if not base_url:
+            raise ValueError("vlm.base_url is required")
+        self.base_url = base_url
         # "generate" = multipart /generate; "openai_chat" = /v1/chat/completions
         self.api_style = str(vlm_cfg.get("api_style", "generate")).strip().lower()
         self.generate_path = vlm_cfg.get("generate_path", "/generate")
@@ -22,12 +38,22 @@ class VlmClient:
         self.api_key_header = vlm_cfg.get("api_key_header", "X-API-Key")
         self.api_key_env = vlm_cfg.get("api_key_env", "ALFA_VLM_API_KEY")
         self.defaults = {
-            "max_new_tokens": vlm_cfg.get("max_new_tokens", 2048),
+            "max_new_tokens": _clamp_int(
+                vlm_cfg.get("max_new_tokens", MAX_NEW_TOKENS),
+                default=MAX_NEW_TOKENS,
+                lo=1,
+                hi=MAX_NEW_TOKENS,
+            ),
             "temperature": vlm_cfg.get("temperature", 0.0),
             "top_p": vlm_cfg.get("top_p", 1.0),
             "top_k": vlm_cfg.get("top_k", 0),
             "repetition_penalty": vlm_cfg.get("repetition_penalty", 1.0),
-            "max_side": vlm_cfg.get("max_side", 1024),
+            "max_side": _clamp_int(
+                vlm_cfg.get("max_side", 1024),
+                default=1024,
+                lo=1,
+                hi=MAX_IMAGE_SIDE,
+            ),
         }
 
     def _headers(self, *, json_body: bool = False) -> dict[str, str]:
@@ -77,8 +103,11 @@ class VlmClient:
         url = f"{self.base_url}{self.generate_path}"
         data: dict[str, Any] = {
             "prompt": prompt,
-            "max_new_tokens": overrides.get(
-                "max_new_tokens", self.defaults["max_new_tokens"]
+            "max_new_tokens": _clamp_int(
+                overrides.get("max_new_tokens", self.defaults["max_new_tokens"]),
+                default=int(self.defaults["max_new_tokens"]),
+                lo=1,
+                hi=MAX_NEW_TOKENS,
             ),
             "temperature": overrides.get("temperature", self.defaults["temperature"]),
             "top_p": overrides.get("top_p", self.defaults["top_p"]),
@@ -86,7 +115,12 @@ class VlmClient:
             "repetition_penalty": overrides.get(
                 "repetition_penalty", self.defaults["repetition_penalty"]
             ),
-            "max_side": overrides.get("max_side", self.defaults["max_side"]),
+            "max_side": _clamp_int(
+                overrides.get("max_side", self.defaults["max_side"]),
+                default=int(self.defaults["max_side"]),
+                lo=1,
+                hi=MAX_IMAGE_SIDE,
+            ),
         }
         if system_prompt:
             data["system_prompt"] = system_prompt
@@ -107,7 +141,11 @@ class VlmClient:
                 headers=self._headers(),
                 timeout=self.timeout_s,
             )
-            resp.raise_for_status()
+            if not resp.ok:
+                raise requests.HTTPError(
+                    f"{resp.status_code} for {url}: {resp.text[:500]}",
+                    response=resp,
+                )
             return resp.json()
         finally:
             for fh in opened:

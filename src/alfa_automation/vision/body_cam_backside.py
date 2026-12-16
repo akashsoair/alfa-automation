@@ -1,17 +1,22 @@
-"""BodyCam backside — extract vehicle_number from backside video via VLM at 1 FPS."""
+"""BodyCam backside — extract vehicle_number from backside video via VLM (1 frame / 2s)."""
 
 from __future__ import annotations
 
 import json
 import re
-from copy import deepcopy
+import shutil
 from pathlib import Path
 from typing import Any
 
 import cv2
 
-from alfa_automation.utils.config import load_config, repo_root
+from alfa_automation.utils.config import camera_vlm_config, load_config, repo_root
+from alfa_automation.utils.frames import frame_index_from_path, list_frame_groups
+from alfa_automation.utils.progress import StageProgress, count_sampled_frames
+from alfa_automation.utils.results import prepare_result_run, resolve_result_id
+from alfa_automation.utils.timing import elapsed_s, start_timer
 from alfa_automation.utils.vlm_client import VlmClient
+from alfa_automation.vision.field_values import fill_absent
 
 # Schema keys from README.md — BodyCam backside
 BACKSIDE_FIELDS = ("vehicle_number",)
@@ -41,30 +46,15 @@ Extract the fields below. Every key must appear — never omit a key.
 
 Return exactly:
 {
-  "vehicle_number": null
+  "vehicle_number": "ABSENT"
 }
 
 Rules:
 - vehicle_number: the vehicle registration / number plate text if readable
   (e.g. Indian plates like MH12AB1234). Prefer the plate on the vehicle backside.
-  If unreadable or not visible, use null.
-- Do not invent values. Unreadable / absent → null.
+  If unreadable or not visible, use "ABSENT".
+- Do not invent values. Unreadable / absent → "ABSENT".
 """
-
-# Local OpenAI-compatible VLM defaults for this camera (overridable via config).
-DEFAULT_LOCAL_VLM = {
-    "base_url": "http://127.0.0.1:8000",
-    "api_style": "openai_chat",
-    "chat_path": "/v1/chat/completions",
-    "docs_url": "http://127.0.0.1:8000/docs",
-    "model": "Qwen3-VL-32B-Instruct",
-    "timeout_s": 300,
-    "max_new_tokens": 2048,
-    "max_side": 1024,
-    "temperature": 0.0,
-    "top_p": 1.0,
-}
-
 
 def _parse_json_object(text: str) -> dict[str, Any]:
     text = text.strip()
@@ -98,21 +88,15 @@ def _coerce_value(raw: Any) -> str | None:
 
 
 def normalize_backside_result(raw: dict[str, Any]) -> dict[str, Any]:
-    """Always return every BACKSIDE_FIELDS key; use null when not extracted."""
+    """Always return every BACKSIDE_FIELDS key; use ABSENT when not extracted."""
     out: dict[str, Any] = {}
     for key in BACKSIDE_FIELDS:
         out[key] = _coerce_value(raw.get(key))
-    return out
-
-
-def _merge_vlm_cfg(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    out = deepcopy(base)
-    out.update(overlay)
-    return out
+    return fill_absent(out)
 
 
 class BodyCamBackside:
-    """Sample backside video at 1 FPS, dump frames + per-frame JSON via VLM."""
+    """Sample backside video every 2 seconds, dump frames + per-frame JSON via VLM."""
 
     def __init__(
         self,
@@ -123,7 +107,7 @@ class BodyCamBackside:
         self.config = config if config is not None else load_config(config_path)
         cam = self.config.get("cameras", {}).get("bodycam_backside", {})
         self.folder_name = cam.get("folder", "bodycam_backside")
-        self.sample_fps = float(cam.get("sample_fps", 1.0))
+        self.sample_fps = float(cam.get("sample_fps", 0.5))
         self.raw_root = Path(self.config.get("paths", {}).get("raw_root", "data/raw"))
         out_root = self.config.get("paths", {}).get("outputs_root", "outputs/results")
         self.outputs_root = Path(out_root)
@@ -131,20 +115,7 @@ class BodyCamBackside:
         if vlm is not None:
             self.vlm = vlm
         else:
-            global_vlm = dict(self.config.get("vlm", {}))
-            camera_vlm = dict(cam.get("vlm", {}))
-            # Prefer camera override, else local openai_chat defaults for this stage.
-            if camera_vlm:
-                vlm_cfg = _merge_vlm_cfg(global_vlm, camera_vlm)
-            elif str(global_vlm.get("api_style", "")).lower() in {
-                "openai_chat",
-                "chat",
-                "openai",
-            }:
-                vlm_cfg = global_vlm
-            else:
-                vlm_cfg = dict(DEFAULT_LOCAL_VLM)
-            self.vlm = VlmClient(vlm_cfg)
+            self.vlm = VlmClient(camera_vlm_config(self.config, "bodycam_backside"))
 
     def _abs(self, path: Path) -> Path:
         return path if path.is_absolute() else repo_root() / path
@@ -162,7 +133,12 @@ class BodyCamBackside:
         return sorted({p.resolve() for p in videos if p.is_file()})
 
     def _out_dir(self, exp_name: str, video_stem: str) -> Path:
-        dest = self._abs(self.outputs_root) / exp_name / "bodycam_backside" / video_stem
+        dest = (
+            self._abs(self.outputs_root)
+            / resolve_result_id()
+            / "bodycam_backside"
+            / video_stem
+        )
         dest.mkdir(parents=True, exist_ok=True)
         return dest
 
@@ -183,6 +159,7 @@ class BodyCamBackside:
             raise ValueError(f"Failed to read frame: {path}")
         height, width = image_bgr.shape[:2]
 
+        t0 = start_timer()
         text = self.vlm.generate_text(
             prompt=USER_PROMPT,
             image_paths=[path],
@@ -200,6 +177,7 @@ class BodyCamBackside:
             "timestamp_s": timestamp_s,
             "image_size": {"width": width, "height": height},
             "fields": fields,
+            "elapsed_s": elapsed_s(t0),
         }
 
     def process_video(
@@ -210,7 +188,7 @@ class BodyCamBackside:
         sample_fps: float | None = None,
     ) -> dict[str, Any]:
         """
-        Sample video at ``sample_fps`` (default 1), dump each frame + JSON, call VLM.
+        Sample video at ``sample_fps`` (default 0.5), dump each frame + JSON, call VLM.
 
         Writes under:
           outputs/results/<exp>/bodycam_backside/<video_stem>/
@@ -222,6 +200,7 @@ class BodyCamBackside:
         if not path.is_file():
             raise FileNotFoundError(f"Video not found: {path}")
 
+        t0 = start_timer()
         fps_target = float(sample_fps if sample_fps is not None else self.sample_fps)
         if fps_target <= 0:
             raise ValueError("sample_fps must be > 0")
@@ -239,6 +218,8 @@ class BodyCamBackside:
         next_t = 0.0
         sample_i = 0
         frame_results: list[dict[str, Any]] = []
+        total = count_sampled_frames(path, fps_target)
+        progress = StageProgress(total, desc="bodycam_backside")
 
         try:
             while True:
@@ -273,7 +254,12 @@ class BodyCamBackside:
                 )
                 result["json"] = str(json_path.resolve())
                 frame_results.append(result)
+                progress.update(current=stem)
                 next_t += interval_s
+            progress.close()
+        except Exception:
+            progress.close(status="failed")
+            raise
         finally:
             cap.release()
 
@@ -283,8 +269,67 @@ class BodyCamBackside:
             "sample_fps": fps_target,
             "source_fps": src_fps or None,
             "frame_count": len(frame_results),
+            "elapsed_s": elapsed_s(t0),
             "output_dir": str(out_dir.resolve()),
             "frames": frame_results,
+        }
+        summary_path = out_dir / "summary.json"
+        summary_path.write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        summary["summary_json"] = str(summary_path.resolve())
+        return summary
+
+    def process_frames(
+        self,
+        frame_paths: list[Path],
+        *,
+        exp_name: str,
+        stem: str,
+        sample_fps: float | None = None,
+    ) -> dict[str, Any]:
+        """Run VLM on already dumped frames when the source video is absent."""
+        if not frame_paths:
+            raise ValueError("frame_paths is empty")
+        t0 = start_timer()
+        fps_target = float(sample_fps if sample_fps is not None else self.sample_fps)
+        out_dir = self._out_dir(exp_name, stem)
+        frames_dir = out_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        progress = StageProgress(len(frame_paths), desc="bodycam_backside")
+        frame_results: list[dict[str, Any]] = []
+        try:
+            for i, src in enumerate(frame_paths, 1):
+                index = frame_index_from_path(src, i)
+                dest = frames_dir / f"frame_{index:06d}.jpg"
+                shutil.copy2(src, dest)
+                timestamp_s = round((index - 1) / fps_target, 3) if fps_target > 0 else None
+                result = self.extract_frame(
+                    dest, frame_index=index, timestamp_s=timestamp_s
+                )
+                json_path = frames_dir / f"frame_{index:06d}.json"
+                json_path.write_text(
+                    json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                result["json"] = str(json_path.resolve())
+                frame_results.append(result)
+                progress.update(current=dest.name)
+            progress.close()
+        except Exception:
+            progress.close(status="failed")
+            raise
+        summary = {
+            "video": str(frame_paths[0].parent.resolve()),
+            "exp_name": exp_name,
+            "sample_fps": fps_target,
+            "source_fps": None,
+            "frame_count": len(frame_results),
+            "elapsed_s": elapsed_s(t0),
+            "output_dir": str(out_dir.resolve()),
+            "frames": frame_results,
+            "source": "frames",
         }
         summary_path = out_dir / "summary.json"
         summary_path.write_text(
@@ -301,7 +346,7 @@ class BodyCamBackside:
         sample_fps: float | None = None,
         video: str | Path | None = None,
     ) -> list[dict[str, Any]]:
-        """Process one video path or every video under data/raw/<exp>/bodycam_backside/."""
+        """Process videos, or pre-dumped frames when no video is present."""
         if video is not None:
             return [
                 self.process_video(
@@ -309,9 +354,18 @@ class BodyCamBackside:
                 )
             ]
         results: list[dict[str, Any]] = []
-        for vid in self.list_videos(exp_name):
+        videos = self.list_videos(exp_name)
+        if videos:
+            for vid in videos:
+                results.append(
+                    self.process_video(vid, exp_name=exp_name, sample_fps=sample_fps)
+                )
+            return results
+        for stem, frames in list_frame_groups(self.exp_dir(exp_name)):
             results.append(
-                self.process_video(vid, exp_name=exp_name, sample_fps=sample_fps)
+                self.process_frames(
+                    frames, exp_name=exp_name, stem=stem, sample_fps=sample_fps
+                )
             )
         return results
 
@@ -320,7 +374,7 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Run BodyCam backside VLM extraction at 1 FPS for an experiment."
+        description="Run BodyCam backside VLM extraction at 1 frame every 2 seconds."
     )
     parser.add_argument(
         "--exp",
@@ -341,15 +395,22 @@ def main() -> None:
         "--fps",
         type=float,
         default=None,
-        help="Sample rate in frames per second (default: 1.0)",
+        help="Sample rate in frames per second (default: 0.5, one frame every 2 seconds)",
     )
     parser.add_argument(
         "--out",
         default=None,
         help="Optional path to write aggregate JSON",
     )
+    parser.add_argument(
+        "--result",
+        default=None,
+        help="Result folder name under outputs/results/ (default: <exp>_YYYYMMDD_HHMMSS)",
+    )
     args = parser.parse_args()
 
+    result_id = prepare_result_run(args.exp, args.result, config=load_config(args.config) if args.config else None)
+    print(f"result_id: {result_id}")
     cam = BodyCamBackside(config_path=args.config)
     payload = cam.run_exp(args.exp, sample_fps=args.fps, video=args.video)
     text = json.dumps(payload, indent=2, ensure_ascii=False)

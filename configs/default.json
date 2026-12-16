@@ -8,7 +8,26 @@
     "template_exp": "data/raw/_template"
   },
   "vlm": {
+    "base_url": "http://100.124.166.8:8091",
+    "api_style": "generate",
+    "generate_path": "/generate",
+    "docs_url": "http://100.124.166.8:8091/docs",
+    "health_url": "http://100.124.166.8:8091/health",
+    "model_url": "http://100.124.166.8:8091/model",
+    "api_key_header": "X-API-Key",
+    "api_key_env": "ALFA_VLM_API_KEY",
+    "model": "Qwen3-VL-32B-Instruct",
+    "timeout_s": 900,
+    "max_new_tokens": 2048,
+    "temperature": 0.0,
+    "top_p": 1.0,
+    "top_k": 0,
+    "repetition_penalty": 1.0,
+    "max_side": 1024
+  },
+  "vlm_8B": {
     "base_url": "http://217.18.55.127:8091",
+    "api_style": "generate",
     "generate_path": "/generate",
     "docs_url": "http://217.18.55.127:8091/docs",
     "health_url": "http://217.18.55.127:8091/health",
@@ -16,8 +35,8 @@
     "api_key_header": "X-API-Key",
     "api_key_env": "ALFA_VLM_API_KEY",
     "model": "Qwen/Qwen3-VL-8B-Instruct-FP8",
-    "timeout_s": 120,
-    "max_new_tokens": 256,
+    "timeout_s": 900,
+    "max_new_tokens": 2048,
     "temperature": 0.0,
     "top_p": 1.0,
     "top_k": 0,
@@ -40,14 +59,9 @@
       "folder": "bodycam_backside",
       "media": "video",
       "stage": 1,
-      "sample_fps": 1.0,
+      "sample_fps": 0.5,
       "vlm": {
-        "base_url": "http://127.0.0.1:8000",
-        "api_style": "openai_chat",
-        "chat_path": "/v1/chat/completions",
-        "docs_url": "http://127.0.0.1:8000/docs",
-        "model": "Qwen3-VL-32B-Instruct",
-        "timeout_s": 300,
+        "timeout_s": 900,
         "max_new_tokens": 2048,
         "max_side": 1024,
         "temperature": 0.0
@@ -58,30 +72,19 @@
       "media": "image",
       "stage": 2,
       "vlm": {
-        "base_url": "http://127.0.0.1:8000",
-        "api_style": "openai_chat",
-        "chat_path": "/v1/chat/completions",
-        "docs_url": "http://127.0.0.1:8000/docs",
-        "model": "Qwen3-VL-32B-Instruct",
-        "timeout_s": 300,
+        "timeout_s": 900,
         "max_new_tokens": 2048,
         "max_side": 1024,
         "temperature": 0.0
       }
     },
-
     "bodycam_interior": {
       "folder": "bodycam_interior",
       "media": "video",
       "stage": 3,
-      "sample_fps": 1.0,
+      "sample_fps": 0.5,
       "vlm": {
-        "base_url": "http://127.0.0.1:8000",
-        "api_style": "openai_chat",
-        "chat_path": "/v1/chat/completions",
-        "docs_url": "http://127.0.0.1:8000/docs",
-        "model": "Qwen3-VL-32B-Instruct",
-        "timeout_s": 300,
+        "timeout_s": 900,
         "max_new_tokens": 2048,
         "max_side": 1024,
         "temperature": 0.0
@@ -91,31 +94,20 @@
       "folder": "eventcam",
       "media": "video",
       "stage": 4,
-      "sample_fps": 1.0,
+      "sample_fps": 0.5,
       "vlm": {
-        "base_url": "http://127.0.0.1:8000",
-        "api_style": "openai_chat",
-        "chat_path": "/v1/chat/completions",
-        "docs_url": "http://127.0.0.1:8000/docs",
-        "model": "Qwen3-VL-32B-Instruct",
-        "timeout_s": 300,
+        "timeout_s": 900,
         "max_new_tokens": 2048,
         "max_side": 1024,
         "temperature": 0.0
       }
     },
-
     "handcam": {
       "folder": "handcam",
       "media": "image",
       "stage": 4,
       "vlm": {
-        "base_url": "http://127.0.0.1:8000",
-        "api_style": "openai_chat",
-        "chat_path": "/v1/chat/completions",
-        "docs_url": "http://127.0.0.1:8000/docs",
-        "model": "Qwen3-VL-32B-Instruct",
-        "timeout_s": 300,
+        "timeout_s": 900,
         "max_new_tokens": 2048,
         "max_side": 1024,
         "temperature": 0.0

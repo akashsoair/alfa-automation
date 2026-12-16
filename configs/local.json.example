@@ -1,6 +1,14 @@
 {
   "vlm": {
+    "base_url": "http://100.124.166.8:8091",
+    "api_style": "generate",
+    "generate_path": "/generate",
+    "model": "Qwen3-VL-32B-Instruct"
+  },
+  "vlm_8B": {
     "base_url": "http://217.18.55.127:8091",
+    "api_style": "generate",
+    "generate_path": "/generate",
     "model": "Qwen/Qwen3-VL-8B-Instruct-FP8"
   }
 }

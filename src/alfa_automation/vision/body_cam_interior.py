@@ -1,17 +1,27 @@
-"""BodyCam interior — extract truck-interior inspection fields via VLM at 1 FPS."""
+"""BodyCam interior — extract truck-interior inspection fields via VLM (1 frame / 2s)."""
 
 from __future__ import annotations
 
 import json
 import re
-from copy import deepcopy
+import shutil
 from pathlib import Path
 from typing import Any
 
 import cv2
 
-from alfa_automation.utils.config import load_config, repo_root
+from alfa_automation.utils.config import camera_vlm_config, load_config, repo_root
+from alfa_automation.utils.frames import frame_index_from_path, list_frame_groups
+from alfa_automation.utils.progress import StageProgress, count_sampled_frames
+from alfa_automation.utils.results import prepare_result_run, resolve_result_id
+from alfa_automation.utils.timing import elapsed_s, start_timer
 from alfa_automation.utils.vlm_client import VlmClient
+from alfa_automation.vision.field_values import (
+    ABSENT,
+    coerce_cleanliness,
+    fill_absent,
+    is_absent,
+)
 
 # Schema keys from README.md — BodyCam interior
 INTERIOR_FIELDS = (
@@ -67,7 +77,7 @@ STRICT FOCUS:
 - IGNORE everything outside the vehicle (ground outside, buildings, sky, other
   vehicles, people outside, exterior panels).
 - If the frame is mostly outside / not clearly inside, set inspection fields to
-  null (do not guess from exterior scene).
+  "ABSENT" (do not guess from exterior scene).
 
 Focus inside on CLEAN / LITTERED / WET FLOOR, paper litter, spillage, foreign
 items, pests, and wall/ceiling integrity. Extract ALL fields below. Every key
@@ -75,57 +85,46 @@ must appear — never omit a key.
 
 Return exactly:
 {
-  "vehicle_number": null,
-  "vehicle_cleanliness_score": null,
-  "raw_material_spillage": null,
-  "wet_floor": null,
-  "foreign_item_present": null,
-  "foreign_item_present_desc": null,
-  "insects_infestation": null,
-  "insect_droppings": null,
-  "wall_ceiling_holes": null,
-  "wall_ceiling_light_gaps": null
+  "vehicle_number": "ABSENT",
+  "vehicle_cleanliness_score": "ABSENT",
+  "raw_material_spillage": "ABSENT",
+  "wet_floor": "ABSENT",
+  "foreign_item_present": "ABSENT",
+  "foreign_item_present_desc": "ABSENT",
+  "insects_infestation": "ABSENT",
+  "insect_droppings": "ABSENT",
+  "wall_ceiling_holes": "ABSENT",
+  "wall_ceiling_light_gaps": "ABSENT"
 }
 
 Rules (all based on INSIDE the vehicle only):
 - vehicle_number: plate / registration only if readable from an interior view
-  (e.g. painted/posted inside). Else null. Do not read plates from outside.
-- vehicle_cleanliness_score: interior cleanliness as a short label or 0–10
-  score string (e.g. "CLEAN", "LITTERED", "7/10"). null if interior unclear.
-  Treat paper litter (paper scraps, torn labels, cardboard bits, receipts,
-  wrappers, packaging paper on the floor/walls) as litter — prefer "LITTERED"
-  (or a lower score) when paper litter is clearly visible.
-- raw_material_spillage: true/false if spilled raw material is visible on the
-  interior floor/walls; null if unclear / not interior.
-- wet_floor: true/false if the INTERIOR floor looks wet / pooled liquid.
-- foreign_item_present: true/false if unexpected non-cargo debris/items are
-  present INSIDE the vehicle. Paper litter counts as foreign/debris when it is
-  not part of intended cargo packaging currently in use.
+  (e.g. painted/posted inside). Else "ABSENT". Do not read plates from outside.
+- vehicle_cleanliness_score: MUST be exactly "CLEAN", "LITTERED", or
+  "WET FLOOR". "ABSENT" if interior unclear. LITTERED only for loose debris
+  that is not cargo: torn scraps, receipts, wrappers, or loose paper lying
+  on the floor/walls. Intact cargo is NOT litter: white packets, labeled
+  sheets still on boxes/bags, stacked packs, and packaging that belongs to
+  the goods. Use "WET FLOOR" when the interior floor is wet; otherwise
+  "CLEAN" when the interior looks clean, including when only cargo packets
+  are visible.
+- raw_material_spillage: MUST be true or false if the interior is visible;
+  "ABSENT" only if unclear / not interior.
+- wet_floor: MUST be true or false if the INTERIOR floor is visible.
+- foreign_item_present: MUST be true or false if the interior is visible.
+  true only for unexpected non-cargo debris. Cargo packets, box labels, and
+  packaging that belongs to the goods are NOT foreign items.
 - foreign_item_present_desc: short description when foreign_item_present is
-  true (interior only); mention paper litter explicitly when that is what you
-  see (e.g. "paper scraps on floor"). else null.
-- insects_infestation: true/false if insects are visible INSIDE; null if unclear.
-- insect_droppings: true/false if droppings / frass are visible INSIDE.
-- wall_ceiling_holes: true/false if holes in INTERIOR walls/ceiling are visible.
-- wall_ceiling_light_gaps: true/false if light gaps / cracks in INTERIOR
-  walls/ceiling are letting daylight in.
+  true (interior only); mention loose paper litter only when that is what you
+  see (e.g. "paper scraps on floor"). else "ABSENT".
+- insects_infestation: MUST be true or false if the interior is visible.
+- insect_droppings: MUST be true or false if the interior is visible.
+- wall_ceiling_holes: MUST be true or false if interior walls/ceiling are visible.
+- wall_ceiling_light_gaps: MUST be true or false if interior walls/ceiling
+  are visible.
 
-Do not invent values. Outside-only / unreadable / not visible → null.
+Do not invent values. Outside-only / unreadable / not visible → "ABSENT".
 """
-
-DEFAULT_LOCAL_VLM = {
-    "base_url": "http://127.0.0.1:8000",
-    "api_style": "openai_chat",
-    "chat_path": "/v1/chat/completions",
-    "docs_url": "http://127.0.0.1:8000/docs",
-    "model": "Qwen3-VL-32B-Instruct",
-    "timeout_s": 300,
-    "max_new_tokens": 2048,
-    "max_side": 1024,
-    "temperature": 0.0,
-    "top_p": 1.0,
-}
-
 
 def _parse_json_object(text: str) -> dict[str, Any]:
     text = text.strip()
@@ -178,25 +177,23 @@ def _coerce_bool(raw: Any) -> bool | None:
 
 
 def normalize_interior_result(raw: dict[str, Any]) -> dict[str, Any]:
-    """Always return every INTERIOR_FIELDS key; use null when not extracted."""
+    """Always return every INTERIOR_FIELDS key; use ABSENT when not extracted."""
     out: dict[str, Any] = {}
     for key in INTERIOR_FIELDS:
         value = raw.get(key)
         if key in BOOL_FIELDS:
-            out[key] = _coerce_bool(value)
+            coerced = _coerce_bool(value)
+            out[key] = ABSENT if coerced is None else coerced
+        elif key == "vehicle_cleanliness_score":
+            out[key] = coerce_cleanliness(value)
         else:
-            out[key] = _coerce_value(value)
-    return out
-
-
-def _merge_vlm_cfg(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]:
-    out = deepcopy(base)
-    out.update(overlay)
-    return out
+            coerced = _coerce_value(value)
+            out[key] = ABSENT if is_absent(coerced) else coerced
+    return fill_absent(out)
 
 
 class BodyCamInterior:
-    """Sample interior video at 1 FPS, dump frames + per-frame JSON via VLM."""
+    """Sample interior video every 2 seconds, dump frames + per-frame JSON via VLM."""
 
     def __init__(
         self,
@@ -207,7 +204,7 @@ class BodyCamInterior:
         self.config = config if config is not None else load_config(config_path)
         cam = self.config.get("cameras", {}).get("bodycam_interior", {})
         self.folder_name = cam.get("folder", "bodycam_interior")
-        self.sample_fps = float(cam.get("sample_fps", 1.0))
+        self.sample_fps = float(cam.get("sample_fps", 0.5))
         self.raw_root = Path(self.config.get("paths", {}).get("raw_root", "data/raw"))
         out_root = self.config.get("paths", {}).get("outputs_root", "outputs/results")
         self.outputs_root = Path(out_root)
@@ -215,19 +212,7 @@ class BodyCamInterior:
         if vlm is not None:
             self.vlm = vlm
         else:
-            global_vlm = dict(self.config.get("vlm", {}))
-            camera_vlm = dict(cam.get("vlm", {}))
-            if camera_vlm:
-                vlm_cfg = _merge_vlm_cfg(global_vlm, camera_vlm)
-            elif str(global_vlm.get("api_style", "")).lower() in {
-                "openai_chat",
-                "chat",
-                "openai",
-            }:
-                vlm_cfg = global_vlm
-            else:
-                vlm_cfg = dict(DEFAULT_LOCAL_VLM)
-            self.vlm = VlmClient(vlm_cfg)
+            self.vlm = VlmClient(camera_vlm_config(self.config, "bodycam_interior"))
 
     def _abs(self, path: Path) -> Path:
         return path if path.is_absolute() else repo_root() / path
@@ -245,7 +230,12 @@ class BodyCamInterior:
         return sorted({p.resolve() for p in videos if p.is_file()})
 
     def _out_dir(self, exp_name: str, video_stem: str) -> Path:
-        dest = self._abs(self.outputs_root) / exp_name / "bodycam_interior" / video_stem
+        dest = (
+            self._abs(self.outputs_root)
+            / resolve_result_id()
+            / "bodycam_interior"
+            / video_stem
+        )
         dest.mkdir(parents=True, exist_ok=True)
         return dest
 
@@ -266,6 +256,7 @@ class BodyCamInterior:
             raise ValueError(f"Failed to read frame: {path}")
         height, width = image_bgr.shape[:2]
 
+        t0 = start_timer()
         text = self.vlm.generate_text(
             prompt=USER_PROMPT,
             image_paths=[path],
@@ -283,6 +274,7 @@ class BodyCamInterior:
             "timestamp_s": timestamp_s,
             "image_size": {"width": width, "height": height},
             "fields": fields,
+            "elapsed_s": elapsed_s(t0),
         }
 
     def process_video(
@@ -294,7 +286,7 @@ class BodyCamInterior:
         max_frames: int | None = None,
     ) -> dict[str, Any]:
         """
-        Sample video at ``sample_fps`` (default 1), dump each frame + JSON, call VLM.
+        Sample video at ``sample_fps`` (default 0.5), dump each frame + JSON, call VLM.
 
         Writes under:
           outputs/results/<exp>/bodycam_interior/<video_stem>/
@@ -306,6 +298,7 @@ class BodyCamInterior:
         if not path.is_file():
             raise FileNotFoundError(f"Video not found: {path}")
 
+        t0 = start_timer()
         fps_target = float(sample_fps if sample_fps is not None else self.sample_fps)
         if fps_target <= 0:
             raise ValueError("sample_fps must be > 0")
@@ -331,6 +324,8 @@ class BodyCamInterior:
         next_t = 0.0
         sample_i = 0
         frame_results: list[dict[str, Any]] = []
+        total = count_sampled_frames(path, fps_target, max_frames=limit)
+        progress = StageProgress(total, desc="bodycam_interior")
 
         try:
             while True:
@@ -366,7 +361,12 @@ class BodyCamInterior:
                 )
                 result["json"] = str(json_path.resolve())
                 frame_results.append(result)
+                progress.update(current=stem)
                 next_t += interval_s
+            progress.close()
+        except Exception:
+            progress.close(status="failed")
+            raise
         finally:
             cap.release()
 
@@ -377,8 +377,70 @@ class BodyCamInterior:
             "source_fps": src_fps or None,
             "max_frames": limit,
             "frame_count": len(frame_results),
+            "elapsed_s": elapsed_s(t0),
             "output_dir": str(out_dir.resolve()),
             "frames": frame_results,
+        }
+        summary_path = out_dir / "summary.json"
+        summary_path.write_text(
+            json.dumps(summary, indent=2, ensure_ascii=False) + "\n",
+            encoding="utf-8",
+        )
+        summary["summary_json"] = str(summary_path.resolve())
+        return summary
+
+    def process_frames(
+        self,
+        frame_paths: list[Path],
+        *,
+        exp_name: str,
+        stem: str,
+        sample_fps: float | None = None,
+        max_frames: int | None = None,
+    ) -> dict[str, Any]:
+        """Run VLM on already dumped frames when the source video is absent."""
+        if not frame_paths:
+            raise ValueError("frame_paths is empty")
+        t0 = start_timer()
+        fps_target = float(sample_fps if sample_fps is not None else self.sample_fps)
+        selected = frame_paths[:max_frames] if max_frames is not None else frame_paths
+        out_dir = self._out_dir(exp_name, stem)
+        frames_dir = out_dir / "frames"
+        frames_dir.mkdir(parents=True, exist_ok=True)
+        progress = StageProgress(len(selected), desc="bodycam_interior")
+        frame_results: list[dict[str, Any]] = []
+        try:
+            for i, src in enumerate(selected, 1):
+                index = frame_index_from_path(src, i)
+                dest = frames_dir / f"frame_{index:06d}.jpg"
+                shutil.copy2(src, dest)
+                timestamp_s = round((index - 1) / fps_target, 3) if fps_target > 0 else None
+                result = self.extract_frame(
+                    dest, frame_index=index, timestamp_s=timestamp_s
+                )
+                json_path = frames_dir / f"frame_{index:06d}.json"
+                json_path.write_text(
+                    json.dumps(result, indent=2, ensure_ascii=False) + "\n",
+                    encoding="utf-8",
+                )
+                result["json"] = str(json_path.resolve())
+                frame_results.append(result)
+                progress.update(current=dest.name)
+            progress.close()
+        except Exception:
+            progress.close(status="failed")
+            raise
+        summary = {
+            "video": str(selected[0].parent.resolve()),
+            "exp_name": exp_name,
+            "sample_fps": fps_target,
+            "source_fps": None,
+            "max_frames": max_frames,
+            "frame_count": len(frame_results),
+            "elapsed_s": elapsed_s(t0),
+            "output_dir": str(out_dir.resolve()),
+            "frames": frame_results,
+            "source": "frames",
         }
         summary_path = out_dir / "summary.json"
         summary_path.write_text(
@@ -396,7 +458,7 @@ class BodyCamInterior:
         max_frames: int | None = None,
         video: str | Path | None = None,
     ) -> list[dict[str, Any]]:
-        """Process one video path or every video under data/raw/<exp>/bodycam_interior/."""
+        """Process videos, or pre-dumped frames when no video is present."""
         if video is not None:
             return [
                 self.process_video(
@@ -407,11 +469,24 @@ class BodyCamInterior:
                 )
             ]
         results: list[dict[str, Any]] = []
-        for vid in self.list_videos(exp_name):
+        videos = self.list_videos(exp_name)
+        if videos:
+            for vid in videos:
+                results.append(
+                    self.process_video(
+                        vid,
+                        exp_name=exp_name,
+                        sample_fps=sample_fps,
+                        max_frames=max_frames,
+                    )
+                )
+            return results
+        for stem, frames in list_frame_groups(self.exp_dir(exp_name)):
             results.append(
-                self.process_video(
-                    vid,
+                self.process_frames(
+                    frames,
                     exp_name=exp_name,
+                    stem=stem,
                     sample_fps=sample_fps,
                     max_frames=max_frames,
                 )
@@ -423,7 +498,7 @@ def main() -> None:
     import argparse
 
     parser = argparse.ArgumentParser(
-        description="Run BodyCam interior VLM extraction at 1 FPS for an experiment."
+        description="Run BodyCam interior VLM extraction at 1 frame every 2 seconds."
     )
     parser.add_argument(
         "--exp",
@@ -444,7 +519,7 @@ def main() -> None:
         "--fps",
         type=float,
         default=None,
-        help="Sample rate in frames per second (default: 1.0)",
+        help="Sample rate in frames per second (default: 0.5, one frame every 2 seconds)",
     )
     parser.add_argument(
         "--max-frames",
@@ -457,8 +532,15 @@ def main() -> None:
         default=None,
         help="Optional path to write aggregate JSON",
     )
+    parser.add_argument(
+        "--result",
+        default=None,
+        help="Result folder name under outputs/results/ (default: <exp>_YYYYMMDD_HHMMSS)",
+    )
     args = parser.parse_args()
 
+    result_id = prepare_result_run(args.exp, args.result, config=load_config(args.config) if args.config else None)
+    print(f"result_id: {result_id}")
     cam = BodyCamInterior(config_path=args.config)
     payload = cam.run_exp(
         args.exp,

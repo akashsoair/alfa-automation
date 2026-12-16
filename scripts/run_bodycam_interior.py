@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""CLI: extract BodyCam interior fields from experiment video (1 FPS)."""
+"""CLI: extract BodyCam interior fields from experiment video (1 frame every 2 seconds)."""
 
 from __future__ import annotations
 

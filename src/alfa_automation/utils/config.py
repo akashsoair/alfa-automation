@@ -22,6 +22,35 @@ def _deep_merge(base: dict[str, Any], overlay: dict[str, Any]) -> dict[str, Any]
     return out
 
 
+# Camera stages may override generation limits, never the shared VLM endpoint.
+_CAMERA_VLM_OVERRIDE_KEYS = {
+    "timeout_s",
+    "max_new_tokens",
+    "max_side",
+    "temperature",
+    "top_p",
+    "top_k",
+    "repetition_penalty",
+}
+
+
+def camera_vlm_config(cfg: dict[str, Any], camera_key: str) -> dict[str, Any]:
+    """Build a VLM client config for one camera stage.
+
+    Most cameras use the shared ``vlm`` block. HandCam always uses ``vlm_8B``.
+    Camera blocks may change token / timeout / image-size limits only.
+    """
+    profile = "vlm_8B" if camera_key == "handcam" else "vlm"
+    base = dict(cfg.get(profile) or {})
+    if not str(base.get("base_url") or "").strip():
+        raise ValueError(f"configs {profile}.base_url is required")
+    overlay = dict(((cfg.get("cameras") or {}).get(camera_key) or {}).get("vlm") or {})
+    for key, value in overlay.items():
+        if key in _CAMERA_VLM_OVERRIDE_KEYS:
+            base[key] = value
+    return base
+
+
 def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
     """
     Load default config. If config_path is set, load that file instead.
